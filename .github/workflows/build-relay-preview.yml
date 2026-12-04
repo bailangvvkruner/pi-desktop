@@ -1,0 +1,143 @@
+name: Build relay preview
+
+# Local-test builds for the WSS relay feature (upstream b23394e). Unlike
+# release.yml this needs no signing secrets: Windows artifacts are unsigned and
+# the APK falls back to the debug keystore, which is enough to install and pair
+# by hand. Publish nothing; artifacts only.
+on:
+  workflow_dispatch:
+    inputs:
+      relay_url:
+        description: Default WSS relay URL embedded in the desktop build
+        required: false
+        default: wss://relay.zipimg.cn/relay
+        type: string
+      android:
+        description: Also build the arm64 release APK
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relay-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PI_DESKTOP_DEFAULT_RELAY_URL: ${{ inputs.relay_url }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.11.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/sync-pi.mjs --verify
+      - run: pnpm typecheck
+      - name: Relay and shared tests
+        run: node scripts/run-tests.mjs --test-concurrency=1
+      - name: Build unsigned Windows packages
+        shell: pwsh
+        run: |
+          pnpm dist:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the relay feature is really in the build
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          foreach ($kind in @('Setup', 'Portable')) {
+            $path = "release/Pi-Desktop-$kind-$version-x64.exe"
+            if (-not (Test-Path $path)) { throw "Missing $path" }
+          }
+          $asar = (Resolve-Path 'release/win-unpacked/resources/app.asar').Path
+          $entries = pnpm --filter @pidesktop/desktop exec asar list $asar
+          foreach ($entry in @('out[\\/]main[\\/]agentHost\.js', 'node_modules[\\/]@noble[\\/]ciphers')) {
+            if (-not ($entries -match $entry)) { throw "Expected $entry in app.asar" }
+          }
+          # The relay UI keys and the baked-in default URL must be inside the packaged archive,
+          # which is exactly what the released v0.5.30 lacked.
+          $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($asar))
+          foreach ($needle in @('settings.remote.relayTitle', 'wss://relay.zipimg.cn/relay', 'createRelayHostHandshake')) {
+            if (-not $text.Contains($needle)) { throw "Missing '$needle' in app.asar - relay feature is not packaged" }
+          }
+          'Relay feature verified in app.asar'
+      - name: Smoke test packaged Windows runtime
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $smokeExe = (Resolve-Path -LiteralPath 'release/win-unpacked/Pi Desktop.exe').Path
+          $smokeScript = (Resolve-Path -LiteralPath 'tests/fixtures/function-improvements/packaged-smoke.cjs').Path
+          $smokeResources = (Resolve-Path -LiteralPath 'release/win-unpacked/resources').Path
+          $hadRunAsNode = Test-Path Env:ELECTRON_RUN_AS_NODE
+          $previous = $env:ELECTRON_RUN_AS_NODE
+          try {
+            $env:ELECTRON_RUN_AS_NODE = '1'
+            $arguments = '"' + $smokeScript + '" "' + $smokeResources + '"'
+            $process = Start-Process -FilePath $smokeExe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru `
+              -RedirectStandardOutput "$env:RUNNER_TEMP\smoke.out" -RedirectStandardError "$env:RUNNER_TEMP\smoke.err"
+            if ($process.ExitCode -ne 0) { throw "Packaged runtime smoke test failed: $($process.ExitCode)" }
+          } finally {
+            if ($hadRunAsNode) { $env:ELECTRON_RUN_AS_NODE = $previous } else { Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
+            Get-Content "$env:RUNNER_TEMP\smoke.out" -ErrorAction SilentlyContinue
+            Get-Content "$env:RUNNER_TEMP\smoke.err" -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-desktop-windows-relay
+          path: |
+            release/Pi-Desktop-Setup-*-x64.exe
+            release/Pi-Desktop-Portable-*-x64.exe
+          if-no-files-found: error
+
+  android:
+    if: inputs.android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install mobile dependencies
+        working-directory: apps/mobile
+        run: npm ci
+      - name: Typecheck mobile app
+        working-directory: apps/mobile
+        run: npm run typecheck
+      - name: Test mobile app
+        working-directory: apps/mobile
+        run: npm test
+      - name: Generate the native Android project
+        working-directory: apps/mobile
+        run: npx expo prebuild --platform android --no-install
+      - name: Build the arm64 APK (debug signature without an upload key)
+        working-directory: apps/mobile/android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon --console=plain
+      - name: Verify ABI and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+          test -s "$apk"
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$tools/apksigner" verify --print-certs "$apk" | head -5
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/libhermes.so'
+          echo "APK is signed and carries arm64-v8a"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pi-desktop-android-relay
+          path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
