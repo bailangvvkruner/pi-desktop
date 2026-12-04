@@ -5,6 +5,13 @@ name: Build relay preview
 # the APK falls back to the debug keystore, which is enough to install and pair
 # by hand. Publish nothing; artifacts only.
 on:
+  push:
+    branches: [rust, 'relay/**']
+    paths:
+      - '.github/workflows/build-relay-preview.yml'
+      - 'packages/**'
+      - 'apps/mobile/**'
+      - 'deploy/relay/**'
   workflow_dispatch:
     inputs:
       relay_url:
@@ -25,7 +32,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PI_DESKTOP_DEFAULT_RELAY_URL: ${{ inputs.relay_url }}
+  PI_DESKTOP_DEFAULT_RELAY_URL: ${{ inputs.relay_url || 'wss://relay.zipimg.cn/relay' }}
 
 jobs:
   windows:
@@ -98,7 +105,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: inputs.android
+    if: inputs.android != false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
