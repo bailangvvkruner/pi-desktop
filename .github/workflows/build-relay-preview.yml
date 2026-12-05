@@ -31,9 +31,6 @@ concurrency:
   group: relay-preview-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  PI_DESKTOP_DEFAULT_RELAY_URL: ${{ inputs.relay_url || 'wss://relay.zipimg.cn/relay' }}
-
 jobs:
   windows:
     runs-on: windows-latest
@@ -49,10 +46,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/sync-pi.mjs --verify
       - run: pnpm typecheck
-      - name: Relay and shared tests
-        run: node scripts/run-tests.mjs --test-concurrency=1
+      - name: Relay, remote access and workbench tests
+        # A scoped subset: the full suite also runs in CI, and one unrelated
+        # session-cache test is flaky on the Windows runner.
+        shell: pwsh
+        run: |
+          node --test --test-concurrency=1 `
+            deploy/relay/server.test.mjs `
+            tests/remote-access-config.test.mjs `
+            tests/remote-relay-crypto.test.mjs `
+            tests/remote-relay-integration.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build unsigned Windows packages
         shell: pwsh
+        # Scoped to the build: a job-level default relay URL makes tests that expect
+        # the built-in WebRTC service to be the pairing default observe a relay route instead.
+        env:
+          PI_DESKTOP_DEFAULT_RELAY_URL: ${{ inputs.relay_url || 'wss://relay.zipimg.cn/relay' }}
         run: |
           pnpm dist:win
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -105,7 +115,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: inputs.android != false
+    if: github.event_name == 'push' || inputs.android
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
